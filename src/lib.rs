@@ -142,6 +142,8 @@ enum Shell {
     Bash,
     Zsh,
     Fish,
+    #[value(alias = "nushell")]
+    Nu,
 }
 
 impl Shell {
@@ -150,6 +152,7 @@ impl Shell {
             Self::Bash => "bash",
             Self::Zsh => "zsh",
             Self::Fish => "fish",
+            Self::Nu => "nu",
         }
     }
 }
@@ -347,6 +350,7 @@ fn infer_shell() -> Option<Shell> {
         "bash" => Some(Shell::Bash),
         "zsh" => Some(Shell::Zsh),
         "fish" => Some(Shell::Fish),
+        "nu" | "nushell" => Some(Shell::Nu),
         _ => None,
     }
 }
@@ -354,7 +358,7 @@ fn infer_shell() -> Option<Shell> {
 fn resolve_shell(shell: Option<Shell>) -> Result<Shell, String> {
     shell
         .or_else(infer_shell)
-        .ok_or("Could not infer shell. Pass one explicitly: bash, zsh, or fish.".to_string())
+        .ok_or("Could not infer shell. Pass one explicitly: bash, zsh, fish, or nu.".to_string())
 }
 
 fn handle_shell_command(command: ShellCommand) -> Result<(), String> {
@@ -436,6 +440,9 @@ fn install_shell_integration(shell: Shell) -> Result<(), String> {
     let runin_bin =
         env::current_exe().map_err(|e| format!("Failed to locate runin binary: {e}"))?;
     let install_path = shell_install_path(shell)?;
+    if matches!(shell, Shell::Nu) {
+        check_nu_integration_file(&install_path)?;
+    }
     write_shell_integration(shell, &install_path, &runin_bin)?;
 
     println!("installed: {}", install_path.display());
@@ -449,10 +456,13 @@ fn install_shell_integration(shell: Shell) -> Result<(), String> {
     } else {
         println!();
         println!("Restart your shell, or run:");
-        println!(
-            "  source {}",
-            fish_single_quote(&install_path.to_string_lossy())
-        );
+        let path = install_path.to_string_lossy();
+        let quoted_path = if matches!(shell, Shell::Nu) {
+            nu_string_literal(&path)
+        } else {
+            fish_single_quote(&path)
+        };
+        println!("  source {quoted_path}");
     }
 
     Ok(())
@@ -460,6 +470,9 @@ fn install_shell_integration(shell: Shell) -> Result<(), String> {
 
 fn uninstall_shell_integration(shell: Shell) -> Result<(), String> {
     let install_path = shell_install_path(shell)?;
+    if matches!(shell, Shell::Nu) {
+        check_nu_integration_file(&install_path)?;
+    }
     if install_path.exists() {
         fs::remove_file(&install_path)
             .map_err(|e| format!("Failed removing {}: {e}", install_path.display()))?;
@@ -475,6 +488,23 @@ fn uninstall_shell_integration(shell: Shell) -> Result<(), String> {
         }
     }
 
+    Ok(())
+}
+
+const NU_INTEGRATION_HEADER: &str = "# runin shell integration\n";
+
+fn check_nu_integration_file(path: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(format!("Failed checking {}: {err}", path.display())),
+    }
+
+    let content = fs::read_to_string(path)
+        .map_err(|err| format!("Failed reading {}: {err}", path.display()))?;
+    if !content.starts_with(NU_INTEGRATION_HEADER) {
+        return Err(format!("{} is not managed by runin", path.display()));
+    }
     Ok(())
 }
 
@@ -626,11 +656,12 @@ fn remove_managed_block(content: &str) -> String {
 }
 
 fn shell_install_path(shell: Shell) -> Result<PathBuf, String> {
-    let config = config_home()?;
+    let config = config_home(shell)?;
     Ok(match shell {
         Shell::Bash => config.join("runin").join("runin.bash"),
         Shell::Zsh => config.join("runin").join("runin.zsh"),
         Shell::Fish => config.join("fish").join("conf.d").join("runin.fish"),
+        Shell::Nu => config.join("nushell").join("autoload").join("runin.nu"),
     })
 }
 
@@ -638,16 +669,23 @@ fn shell_rc_path(shell: Shell) -> Result<Option<PathBuf>, String> {
     Ok(match shell {
         Shell::Bash => Some(home_dir()?.join(".bashrc")),
         Shell::Zsh => Some(zdotdir()?.join(".zshrc")),
-        Shell::Fish => None,
+        Shell::Fish | Shell::Nu => None,
     })
 }
 
-fn config_home() -> Result<PathBuf, String> {
+fn config_home(shell: Shell) -> Result<PathBuf, String> {
     if let Some(path) = env::var_os("XDG_CONFIG_HOME") {
-        Ok(PathBuf::from(path))
-    } else {
-        Ok(home_dir()?.join(".config"))
+        let path = PathBuf::from(path);
+        if !matches!(shell, Shell::Nu) || path.is_absolute() {
+            return Ok(path);
+        }
     }
+    let default = if cfg!(target_os = "macos") && matches!(shell, Shell::Nu) {
+        "Library/Application Support"
+    } else {
+        ".config"
+    };
+    Ok(home_dir()?.join(default))
 }
 
 fn home_dir() -> Result<PathBuf, String> {
@@ -668,6 +706,7 @@ fn shell_init(shell: Shell, runin_bin: &Path) -> String {
     match shell {
         Shell::Bash | Shell::Zsh => posix_shell_init(runin_bin),
         Shell::Fish => fish_shell_init(runin_bin),
+        Shell::Nu => nu_shell_init(runin_bin),
     }
 }
 
@@ -736,6 +775,49 @@ function runin
 end
 "#
     )
+}
+
+fn nu_shell_init(runin_bin: &Path) -> String {
+    let runin_bin = nu_string_literal(&runin_bin.to_string_lossy());
+    format!(
+        r#"{NU_INTEGRATION_HEADER}$env.RUNIN_SHELL_INTEGRATION = "1"
+
+def --env --wrapped runin [...args: string] {{
+    # Keep CLI help and setup output available to Nushell pipelines.
+    if (($args | first) in [config init shell doctor -h --help -V --version]) {{
+        run-external {runin_bin} ...$args
+    }} else {{
+        let target = (mktemp -t "runin-cd.XXXXXX")
+        let status = (try {{
+            run-external {runin_bin} "--emit-cd-path" $target ...$args
+            $env.LAST_EXIT_CODE
+        }} catch {{|err| $err.exit_code? | default 1 }})
+
+        let directory = if ($target | path exists) {{
+            open --raw $target | str trim --right --char "\n"
+        }} else {{
+            ""
+        }}
+        rm -f $target
+
+        if ($directory | is-not-empty) {{
+            cd $directory
+        }}
+        $env.LAST_EXIT_CODE = $status
+    }}
+}}
+"#
+    )
+}
+
+fn nu_string_literal(value: &str) -> String {
+    let escaped = value
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r")
+        .replace('\t', "\\t");
+    format!("\"{escaped}\"")
 }
 
 fn sh_single_quote(value: &str) -> String {

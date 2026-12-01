@@ -4,6 +4,8 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+- Added Nushell integration to change to the selected directory after a command exits.
+
 ## [0.5.0] - 2026-09-21
 
 - Made `zoxide` the default directory source, with `fd` remaining available through configuration.

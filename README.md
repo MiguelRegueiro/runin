@@ -24,13 +24,13 @@ runin nvim .   # Start Neovim in the selected directory
 
 The first interactive run opens setup. Choose `fd` there if you want to search under a specific folder. Use `runin config` to change your preferences later.
 
-To have your shell stay in the selected directory after the command exits, install shell integration for bash, zsh, or fish.
+To have your shell stay in the selected directory after the command exits, install shell integration for bash, zsh, fish, or Nushell.
 
 ```bash
 runin shell install
 ```
 
-Restart your shell to activate it. Use `runin --no-cd` to skip the directory change for one run.
+Use `runin shell install nu` if `$SHELL` points to a different shell. Restart your shell to activate the integration. Use `runin --no-cd` to skip the directory change for one run.
 
 See `runin --help` for more options or run `runin doctor` to check your setup.
 

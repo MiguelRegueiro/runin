@@ -4,13 +4,16 @@ use crate::config::{
 };
 use crate::{
     Shell, abbreviate_home_with, abbreviate_zoxide_candidates_with, absolute_root_path,
-    is_broken_pipe, missing_config_non_interactive_error, parse_selection, remove_managed_block,
-    resolve_config_toggle, resolve_include_hidden, selection_path, shell_init, source_block,
-    upsert_managed_block, write_cd_target, write_shell_integration,
+    check_nu_integration_file, is_broken_pipe, missing_config_non_interactive_error,
+    parse_selection, remove_managed_block, resolve_config_toggle, resolve_include_hidden,
+    selection_path, shell_init, source_block, upsert_managed_block, write_cd_target,
+    write_shell_integration,
 };
 use std::fs;
 use std::io;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -153,6 +156,71 @@ fn write_shell_integration_creates_parent_directories() {
     let content = fs::read_to_string(install_path).expect("script should be readable");
     assert!(content.contains("function runin"));
     assert!(content.contains("'/tmp/runin' --emit-cd-path"));
+}
+
+#[test]
+fn nushell_integration_protects_unmanaged_autoload_files() {
+    let dir = TestDir::new();
+    let path = dir.path.join("autoload/runin.nu");
+    check_nu_integration_file(&path).expect("a missing integration should allow installation");
+    write_shell_integration(Shell::Nu, &path, Path::new("/tmp/runin"))
+        .expect("integration should be written");
+    check_nu_integration_file(&path).expect("a generated integration should be recognized");
+
+    fs::write(&path, "def runin [] {}\n").expect("write custom integration");
+    let error =
+        check_nu_integration_file(&path).expect_err("custom integration should be protected");
+    assert!(error.contains("is not managed by runin"));
+}
+
+#[test]
+fn nushell_wrapper_changes_directory_and_preserves_exit_code() {
+    let dir = TestDir::new();
+    let selected = dir.path.join("selected directory");
+    let binary = dir.path.join(r#"runin "binary""#);
+    fs::create_dir(&selected).expect("create selection");
+    fs::write(
+        &binary,
+        r#"#!/bin/sh
+[ "$1" = "--emit-cd-path" ] || exit 99
+if [ "$3" != "--no-cd" ]; then
+    printf '%s\n' "$SELECTED_DIRECTORY" > "$2"
+fi
+exit 42
+"#,
+    )
+    .expect("write fake runin");
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o700))
+        .expect("make fake runin executable");
+    write_shell_integration(Shell::Nu, &dir.path.join("runin.nu"), &binary)
+        .expect("write Nushell integration");
+
+    let output = Command::new("nu")
+        .args([
+            "--no-config-file",
+            "-c",
+            "source runin.nu; runin --no-cd; print $env.LAST_EXIT_CODE; print $env.PWD; runin; print $env.LAST_EXIT_CODE; print $env.PWD",
+        ])
+        .current_dir(&dir.path)
+        .env("SELECTED_DIRECTORY", &selected)
+        .output();
+    let output = match output {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return,
+        result => result.expect("start Nushell"),
+    };
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let initial = dir.path.canonicalize().expect("resolve the test directory");
+    let selected = selected
+        .canonicalize()
+        .expect("resolve the selected directory");
+    assert_eq!(
+        String::from_utf8(output.stdout).expect("read Nushell output"),
+        format!("42\n{}\n42\n{}\n", initial.display(), selected.display())
+    );
 }
 
 #[test]
